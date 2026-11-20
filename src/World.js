@@ -1128,6 +1128,7 @@ export class World {
                 z: v.mesh.position.z,
                 ry: v.mesh.rotation.y,
                 color: v.color,
+                id: v.id,
                 explodeOnCrash: v.explodeOnCrash
             });
         });
@@ -1222,7 +1223,7 @@ export class World {
                     if (d.props && d.props.light) this.applyPartLight(mesh, d.props.light);
                     placedCount++;
                 } else if (d.type === 'vehicle') {
-                    const car = new Vehicle(this.scene, d.x, d.y, d.z, d.color !== undefined ? d.color : 0xff0000, d.explodeOnCrash !== false);
+                    const car = new Vehicle(this.scene, d.x, d.y, d.z, d.color !== undefined ? d.color : 0xff0000, d.explodeOnCrash !== false, d.id || ('veh-' + Math.round(d.x) + '_' + Math.round(d.y) + '_' + Math.round(d.z)));
                     car.mesh.rotation.y = d.ry || 0;
                     this.vehicles.push(car);
                     placedCount++;

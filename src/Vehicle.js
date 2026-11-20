@@ -2,8 +2,14 @@ import * as THREE from 'three';
 import { boxUnwrapUVs, surfaceManager } from './utils.js';
 
 export class Vehicle {
-    constructor(scene, x, y, z, color = 0xff0000, explodeOnCrash = true) {
+    constructor(scene, x, y, z, color = 0xff0000, explodeOnCrash = true, id = null) {
         this.scene = scene;
+        // Stable ID shared by every client (saved in the map / sent when spawned) so a driver's
+        // car can be matched to the same car on everybody else's screen.
+        this.id = id || ('veh-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));
+        this.remoteControlled = false; // true while ANOTHER player is driving it
+        this.netTarget = null;
+        this.lastNetTime = 0;
         this.color = color;
         // Whether hitting something at speed breaks the car apart into pieces.
         // Toggle exposed in the Toolbox UI (see main.js tb-redcar/tb-bluecar handlers).
@@ -68,10 +74,37 @@ export class Vehicle {
         this.scene.add(this.mesh);
     }
 
+    // Called when a 'vehicle_sync' packet arrives from the player driving this car.
+    applyNetState(x, y, z, ry, v) {
+        this.netTarget = { x, y, z, ry, v: v || 0 };
+        this.lastNetTime = performance.now();
+        this.remoteControlled = true;
+    }
+
     update(dt, collidables) {
         if (this.destroyed) {
             this.updateDebris(dt, collidables);
             return;
+        }
+
+        // Someone else is driving: don't simulate, just follow their reported position so the
+        // car (and the avatar sitting on it) moves for everyone instead of the avatar floating.
+        if (this.remoteControlled && this.netTarget) {
+            if (performance.now() - this.lastNetTime > 1500) {
+                this.remoteControlled = false; // driver left / disconnected
+                this.velocity = 0;
+            } else {
+                const t = this.netTarget;
+                const k = Math.min(1, dt * 14);
+                this.mesh.position.x += (t.x - this.mesh.position.x) * k;
+                this.mesh.position.y += (t.y - this.mesh.position.y) * k;
+                this.mesh.position.z += (t.z - this.mesh.position.z) * k;
+                let d = t.ry - this.mesh.rotation.y;
+                d = Math.atan2(Math.sin(d), Math.cos(d));
+                this.mesh.rotation.y += d * k;
+                this.wheels.forEach(w => { w.rotateX(-t.v * dt * 0.5); });
+                return;
+            }
         }
 
         // Apply Drag
@@ -158,6 +191,9 @@ export class Vehicle {
         else this.steering = 0;
     }
 
+    // Forced crash triggered by a network message (the driver's client saw it hit something).
+    crashFromNet() { this._fromNet = true; this.explodeOnCrash = true; this.crash(); }
+
     // Breaks the car apart into flying debris chunks. If explodeOnCrash is off, the car
     // just stops dead against whatever it hit instead of shattering.
     crash() {
@@ -170,6 +206,7 @@ export class Vehicle {
         }
 
         this.destroyed = true;
+        if (!this._fromNet && Vehicle.onCrash) { try { Vehicle.onCrash(this.id); } catch (e) {} }
         const impactSpeed = Math.abs(this.velocity);
         this.velocity = 0;
         this.verticalVel = 0;
@@ -273,3 +310,4 @@ export class Vehicle {
         this.debris = [];
     }
 }
+Vehicle.onCrash = null; // set by main.js to broadcast crashes

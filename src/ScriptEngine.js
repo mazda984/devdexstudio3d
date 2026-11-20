@@ -289,6 +289,11 @@ export const PLAYER_COMMANDS = {
         p._freezeTimer = setTimeout(() => { p.speed = base; p.jumpForce = baseJ; }, num(secs, 3) * 1000);
         p.chat('Frozen!');
     },
+    // ragdoll? [seconds] [launchForce] - body goes limp and tumbles (other players see it too)
+    ragdoll(p, [secs, force]) {
+        if (force !== undefined) { const f = num(force, 0); p.velocity.y = f; p.velocity.x += (Math.random() - 0.5) * f * 0.5; p.velocity.z += (Math.random() - 0.5) * f * 0.5; }
+        p.startRagdoll(num(secs, 4));
+    },
     stumble(p, [s]) { if (p.triggerStumble) p.triggerStumble(num(s, 1)); },
 
     // ---- teleport

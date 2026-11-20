@@ -30,6 +30,7 @@ import nipplejs from 'nipplejs';
 import JSZip from 'jszip';
 import { World, buildPartMaterials } from './World.js';
 import { Vehicle } from './Vehicle.js';
+import * as Physics from './Physics.js';
 import { hooks as scriptHooks, allCommandNames } from './ScriptEngine.js';
 import { Player, createPlayerMesh } from './Player.js';
 import { RemotePlayer } from './RemotePlayer.js';
@@ -422,7 +423,8 @@ function applyDynSync(objects) {
         const part = world.dynamicObjects[i];
         if (!part) return;
         part.userData.netTarget = { x: o.x, y: o.y, z: o.z };
-        part.userData.netVelocity = { x: o.vx, y: o.vy, z: o.vz };
+        part.userData.netVelocity = o.sl ? { x: 0, y: 0, z: 0 } : { x: o.vx, y: o.vy, z: o.vz };
+        if (o.q) part.userData.netQuat = new THREE.Quaternion(o.q[0], o.q[1], o.q[2], o.q[3]);
     });
 }
 
@@ -649,6 +651,28 @@ room.onmessage = (evt) => {
     }
     if (data.type === 'script_cmd') {
         if (evt.clientId !== room.clientId && data.cmd) world.runRemoteCommand(data.cmd, data.args || []);
+        return;
+    }
+    if (data.type === 'vehicle_spawn') {
+        if (evt.clientId !== room.clientId && !world.vehicles.some(v => v.id === data.id)) {
+            const car = new Vehicle(scene, data.x, data.y, data.z, data.color, data.explode !== false, data.id);
+            car.mesh.rotation.y = data.ry || 0;
+            world.vehicles.push(car);
+        }
+        return;
+    }
+    if (data.type === 'vehicle_sync') {
+        if (evt.clientId !== room.clientId) {
+            const v = world.vehicles.find(x => x.id === data.id);
+            if (v && v !== player.vehicle) v.applyNetState(data.x, data.y, data.z, data.ry, data.v);
+        }
+        return;
+    }
+    if (data.type === 'vehicle_crash') {
+        if (evt.clientId !== room.clientId) {
+            const v = world.vehicles.find(x => x.id === data.id);
+            if (v && !v.destroyed) v.crashFromNet();
+        }
         return;
     }
     if (data.type === 'key_collected') {
@@ -2181,7 +2205,7 @@ document.getElementById('tool-script').onclick = () => {
                     <code>OnTouch:block cmd? ...</code> · <code>OnTouchEnd:block cmd? ...</code> · <code>OnStart cmd? ...</code> · <code>OnTimer:10 cmd? ...</code> · <code>OnKey:f cmd? ...</code> · <code>OnDeath cmd? ...</code> · <code>OnTickUpdate:cmd? ...</code> · <code>ifpart:touch block cmd?</code><br>
                     <b>Modifiers</b>: <code>once</code> <code>cooldown=3</code> <code>chance=25</code> — chain with <code>&amp;&amp;</code>: <code>OnTouch:pad heal? 30 &amp;&amp; say? Ahh!</code><br>
                     <b>Block names</b>: exact <code>door1</code>, wildcard <code>lava*</code>, or <code>all</code>.<br>
-                    <b>Player</b>: kill? heal? fullheal? damage? sethealth? maxhealth? shield? speed? jump? gravity? resetstats? launch? push? fling? freeze? stumble? tpTo? tpxyz? tprandom? tpup? tpforward? tpswap? spawnpoint? say? dance? wave? giveTool? removetool? giveweapon? removeweapon? givekey? removekey? haskey? iftool? ifhealth? random? delay? repeat?<br>
+                    <b>Player</b>: kill? heal? fullheal? damage? sethealth? maxhealth? shield? ragdoll? speed? jump? gravity? resetstats? launch? push? fling? freeze? stumble? tpTo? tpxyz? tprandom? tpup? tpforward? tpswap? spawnpoint? say? dance? wave? giveTool? removetool? giveweapon? removeweapon? givekey? removekey? haskey? iftool? ifhealth? random? delay? repeat?<br>
                     <b>Blocks</b>: hide? show? toggle? delete? clone? color? randomcolor? transparency? opacity? glow? unglow? rename? move? moveto? goto? rotate? setrotation? size? grow? shrink? scatter? collide? anchor? unanchor? drop? bounce? shove? spawn? spawnrain? place? explode? explodeat? sound? sky? fog? nofog? brightness? darkness? night? day? message? announce?<br>
                     <b>Animations</b> (OnTickUpdate): changecolor? rise? fall? spin? bob? slide? orbit? patrol? pulse? blink? flicker? rainbow? fade? shake? wobble? door?<br>
                     <b>Examples</b>:<br>
@@ -2400,6 +2424,7 @@ document.getElementById('tool-toolbox')?.addEventListener('click', () => {
             const explodeOnCrash = document.getElementById('tb-car-explode')?.checked !== false;
             const car = new Vehicle(scene, pos.x, Math.max(5, pos.y), pos.z, 0xff3333, explodeOnCrash);
             world.vehicles.push(car);
+            broadcastVehicleSpawn(car);
             updateExplorer();
             addChatMessage('System', 'Red car spawned. Click its seat to drive, jump to get out.');
         });
@@ -2411,6 +2436,7 @@ document.getElementById('tool-toolbox')?.addEventListener('click', () => {
             const explodeOnCrash = document.getElementById('tb-car-explode')?.checked !== false;
             const car = new Vehicle(scene, pos.x, Math.max(5, pos.y), pos.z, 0x3366ff, explodeOnCrash);
             world.vehicles.push(car);
+            broadcastVehicleSpawn(car);
             updateExplorer();
             addChatMessage('System', 'Blue car spawned. Click its seat to drive, jump to get out.');
         });
@@ -3220,6 +3246,7 @@ function explodeAt(center, radius = 14, force = 55, damage = 0) {
                 part.userData.velocityX += diff.x * strength;
                 part.userData.velocityZ += diff.z * strength;
                 part.userData.velocityY = Math.max(part.userData.velocityY || 0, strength * 0.9);
+                Physics.impulse(part, 0, 0, 0, Math.min(2, strength / 40)); // wake it + tumble
             }
         });
     }
@@ -3414,6 +3441,30 @@ const weaponSystemState = { eWasDown: false };
 // Local player's collected key IDs. A plain Set of strings (the "Key ID" set in Properties),
 // not synced directly - each player keeps their own inventory, exactly like the weapon slot.
 const heldKeys = new Set();
+
+
+// --- Vehicle multiplayer sync ----------------------------------------------------------------
+// Cars used to exist only on the client that spawned them, so other players saw the driver's
+// avatar flying through empty air. Now the driver streams the car's transform (~20Hz) and every
+// other client moves its own copy of that car (matched by Vehicle.id) to follow it.
+function broadcastVehicleSpawn(car) {
+    try {
+        room.send({ type: 'vehicle_spawn', id: car.id, x: car.mesh.position.x, y: car.mesh.position.y, z: car.mesh.position.z,
+            ry: car.mesh.rotation.y, color: car.color, explode: car.explodeOnCrash });
+    } catch (e) {}
+}
+Vehicle.onCrash = (id) => { try { room.send({ type: 'vehicle_crash', id }); } catch (e) {} };
+let vehicleSyncTimer = 0;
+function updateVehicleSync(dt) {
+    if (!player.vehicle || player.vehicle.destroyed) return;
+    vehicleSyncTimer += dt;
+    if (vehicleSyncTimer < 0.05) return;
+    vehicleSyncTimer = 0;
+    const v = player.vehicle;
+    try {
+        room.send({ type: 'vehicle_sync', id: v.id, x: v.mesh.position.x, y: v.mesh.position.y, z: v.mesh.position.z, ry: v.mesh.rotation.y, v: v.velocity });
+    } catch (e) {}
+}
 
 // --- Script engine glue --------------------------------------------------------------------
 // ScriptEngine.js is a standalone command library; these hooks give it access to things that
@@ -3644,7 +3695,7 @@ function tryUseVehicleSeat() {
         player.vehicle = null;
         player.velocity.set(0, 12, 0);
         player.position.y += 2;
-    } else if (!vehicle.driver) {
+    } else if (!vehicle.driver && !vehicle.remoteControlled) {
         player.vehicle = vehicle;
         vehicle.driver = player;
         player.velocity.set(0, 0, 0);
@@ -7261,6 +7312,7 @@ function updatePlaying(dt) {
     if (world.mapGroup) world.mapGroup.visible = true;
     menuGroup.visible = false;
     updateWeaponSystem(dt);
+    updateVehicleSync(dt);
     updateKeyPickups(dt);
     updateDoors(dt);
     updateHealthHUD();
@@ -7293,7 +7345,9 @@ function updatePlaying(dt) {
     room.updatePresence({
         position: player.position,
         rotation: player.mesh.rotation.y,
-        animState: player.animState,
+        rx: player.ragdollTimer > 0 ? player.mesh.rotation.x : 0,
+        rz: player.ragdollTimer > 0 ? player.mesh.rotation.z : 0,
+        animState: player.ragdollTimer > 0 ? 'ragdoll' : player.animState,
         map: currentMapName,
         isDead: player.isDead
     });
@@ -7319,12 +7373,6 @@ function updatePlaying(dt) {
     // broadcast state, so everyone looks at the same ball.
     if (world.dynamicObjects && world.dynamicObjects.length > 0) {
         if (isPhysicsHost()) {
-            const PART_GRAVITY = -100;
-            const HORIZONTAL_DAMPING = 0.92; // per-frame-ish decay so blown-around blocks settle down
-            const MAX_PUSH_SPEED = 14; // cap so standing against a part doesn't fling it away instantly
-            const partRaycaster = new THREE.Raycaster();
-            const downVec2 = new THREE.Vector3(0, -1, 0);
-
             // Push boxes for every player the host can see - local AND remote - so a remote
             // player can also kick/shove the ball, not just the host's own player.
             const pushers = [{ mesh: player.mesh, isDead: player.isDead }];
@@ -7337,12 +7385,8 @@ function updatePlaying(dt) {
                 .map(p => ({ box: new THREE.Box3().setFromObject(p.mesh), pos: p.mesh.position }));
 
             world.dynamicObjects.forEach(part => {
-                if (part.userData.velocityY === undefined) part.userData.velocityY = 0;
-                if (part.userData.velocityX === undefined) part.userData.velocityX = 0;
-                if (part.userData.velocityZ === undefined) part.userData.velocityZ = 0;
-
-                // Push: any player (host or remote) walking into an unanchored part shoves it
-                // in the direction they're pushing from, like kicking a ball.
+                // Players walking into an unanchored part shove it away from them, and tip it
+                // over if they hit it high up (see Physics.push). Balls pick up spin from rolling.
                 const partBoxPre = new THREE.Box3().setFromObject(part);
                 for (const pusher of pusherBoxes) {
                     if (!pusher.box.intersectsBox(partBoxPre)) continue;
@@ -7351,39 +7395,15 @@ function updatePlaying(dt) {
                     const dist = Math.hypot(dx, dz);
                     if (dist > 0.0001) {
                         const nx = dx / dist, nz = dz / dist;
-                        const PUSH_ACCEL = 26;
-                        part.userData.velocityX += nx * PUSH_ACCEL * dt;
-                        part.userData.velocityZ += nz * PUSH_ACCEL * dt;
-                        // Nudge apart immediately so the pusher doesn't stay overlapping it and
-                        // keep re-triggering the push every single frame at full force.
-                        part.position.x += nx * 0.08;
-                        part.position.z += nz * 0.08;
+                        const sh = Physics.getShape(part);
+                        const hOff = Math.max(-sh.hy, Math.min(sh.hy, pusher.pos.y + 1.2 - part.position.y));
+                        Physics.push(part, nx, nz, sh.type === 'sphere' ? 45 : 90, dt, hOff);
+                        // Nudge apart so the pusher doesn't stay overlapping and re-trigger at full force.
+                        part.position.x += nx * 0.05;
+                        part.position.z += nz * 0.05;
                     }
                 }
-
-                const speed = Math.hypot(part.userData.velocityX, part.userData.velocityZ);
-                if (speed > MAX_PUSH_SPEED) {
-                    const scale = MAX_PUSH_SPEED / speed;
-                    part.userData.velocityX *= scale;
-                    part.userData.velocityZ *= scale;
-                }
-
-                part.userData.velocityY += PART_GRAVITY * dt;
-                part.position.y += part.userData.velocityY * dt;
-                part.position.x += part.userData.velocityX * dt;
-                part.position.z += part.userData.velocityZ * dt;
-                const dampFactor = Math.pow(HORIZONTAL_DAMPING, dt * 60);
-                part.userData.velocityX *= dampFactor;
-                part.userData.velocityZ *= dampFactor;
-
-                const bbox = new THREE.Box3().setFromObject(part);
-                const halfHeight = Math.max(0.05, (bbox.max.y - bbox.min.y) / 2);
-                partRaycaster.set(new THREE.Vector3(part.position.x, part.position.y + halfHeight + 2, part.position.z), downVec2);
-                const hits = partRaycaster.intersectObjects(world.collidables.filter(c => c !== part), true);
-                if (hits.length > 0 && hits[0].distance <= halfHeight + 2.3) {
-                    part.position.y = hits[0].point.y + halfHeight;
-                    part.userData.velocityY = 0;
-                }
+                Physics.stepPart(part, dt, world.collidables);
             });
 
             // Broadcast the authoritative state to everyone else on this map, throttled so we
@@ -7398,7 +7418,9 @@ function updatePlaying(dt) {
                             x: part.position.x, y: part.position.y, z: part.position.z,
                             vx: part.userData.velocityX || 0,
                             vy: part.userData.velocityY || 0,
-                            vz: part.userData.velocityZ || 0
+                            vz: part.userData.velocityZ || 0,
+                            q: [part.quaternion.x, part.quaternion.y, part.quaternion.z, part.quaternion.w],
+                            sl: part.userData.asleep ? 1 : 0
                         }))
                     });
                 } catch (e) {
@@ -7425,6 +7447,7 @@ function updatePlaying(dt) {
                 part.position.x += (target.x - part.position.x) * LERP;
                 part.position.y += (target.y - part.position.y) * LERP;
                 part.position.z += (target.z - part.position.z) * LERP;
+                if (part.userData.netQuat) part.quaternion.slerp(part.userData.netQuat, LERP);
             });
         }
     }

@@ -111,6 +111,9 @@ export class RemotePlayer {
         if (presence.rotation !== undefined) {
             this.targetRot = presence.rotation;
         }
+        // Ragdoll tilt (see Player.startRagdoll): full body tumble is sent as extra x/z rotation.
+        this.targetRX = presence.rx || 0;
+        this.targetRZ = presence.rz || 0;
         // Always update animState, default to idle if missing
         this.animState = presence.animState || 'idle';
         
@@ -382,6 +385,10 @@ export class RemotePlayer {
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
         this.mesh.rotation.y += diff * lerpFactor;
+        // Tumble / flop (ragdoll) - eases back to upright when not ragdolling.
+        const tiltLerp = Math.min(1, dt * 12);
+        this.mesh.rotation.x += ((this.targetRX || 0) - this.mesh.rotation.x) * tiltLerp;
+        this.mesh.rotation.z += ((this.targetRZ || 0) - this.mesh.rotation.z) * tiltLerp;
 
         // Handle Dance State visibility
         if (this.animState === 'dance') {
@@ -406,7 +413,16 @@ export class RemotePlayer {
         }
 
         // Animation Sync (smooth interpolation)
-        if (this.animState === 'walk') {
+        if (this.animState === 'ragdoll') {
+            // limp flailing limbs, same motion the local player sees
+            const tt = performance.now() / 1000;
+            this.leftArm.rotation.x = Math.sin(tt * 9) * 1.4;
+            this.rightArm.rotation.x = Math.sin(tt * 9 + 2.1) * 1.4;
+            this.leftArm.rotation.z = -0.6 - Math.abs(Math.sin(tt * 6)) * 0.5;
+            this.rightArm.rotation.z = 0.6 + Math.abs(Math.sin(tt * 6 + 1)) * 0.5;
+            this.leftLeg.rotation.x = Math.sin(tt * 8 + 1) * 0.9;
+            this.rightLeg.rotation.x = Math.sin(tt * 8 + 3) * 0.9;
+        } else if (this.animState === 'walk') {
             // Make remote walk slightly janky to match local player's new style
             const walkSpeed = 10.0;
             const amp = 1.4;

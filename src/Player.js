@@ -282,6 +282,11 @@ export class Player {
         this.coyoteTimer = 0;
         this.coyoteMaxTime = 0.15; // 0.15s forgiveness window
 
+        // Ragdoll state (script command ragdoll?): body goes limp and tumbles for a few seconds
+        this.ragdollTimer = 0;
+        this.ragRot = new THREE.Vector3();
+        this.ragAng = new THREE.Vector3();
+
         // Stumble / Trip state (landing from high fall)
         this.stumbleTimer = 0;
         this.stumbleDuration = 1.2; // seconds of being stunned
@@ -1110,6 +1115,32 @@ export class Player {
         this.respawnTimer = 4.0; // Seconds until respawn
     }
 
+    // Goes limp: no control, limbs flail, body tumbles in the air and flops onto the ground.
+    // Inherits the current velocity (so ragdoll? after launch? / push? sends you flying), plus a
+    // random spin. Ends by itself after `seconds`, or earlier if you press jump after 1s.
+    startRagdoll(seconds = 4) {
+        if (this.isDead || this.vehicle) return;
+        this.stopDance();
+        this.ragdollTimer = Math.max(0.5, seconds);
+        this.ragdollTotal = this.ragdollTimer;
+        this.ragRot.set(this.mesh.rotation.x, 0, this.mesh.rotation.z);
+        this.ragAng.set((Math.random() - 0.5) * 12, 0, (Math.random() - 0.5) * 12);
+        this.velocity.y = Math.max(this.velocity.y, 6);
+        this.onGround = false;
+    }
+
+    endRagdoll() {
+        this.ragdollTimer = 0;
+        this.ragRot.set(0, 0, 0);
+        this.mesh.rotation.x = 0;
+        this.mesh.rotation.z = 0;
+        this.leftArm.rotation.set(0, 0, 0);
+        this.rightArm.rotation.set(0, 0, 0);
+        this.leftLeg.rotation.set(0, 0, 0);
+        this.rightLeg.rotation.set(0, 0, 0);
+        this.head.rotation.set(0, 0, 0);
+    }
+
     respawn(world) {
         this.stopDance();
         this.isDead = false;
@@ -1118,6 +1149,7 @@ export class Player {
         
         // Clear stumble state on respawn
         this.stumbleTimer = 0;
+        if (this.ragdollTimer > 0) this.endRagdoll();
         this.animState = 'idle';
         // Reset finish flag so player can trigger finish again after respawn
         this._hasFinished = false;
@@ -1418,7 +1450,7 @@ export class Player {
         // User didn't specify interaction method, but "working car" usually implies driving.
         if (input.e && world && world.vehicles) {
             for (const v of world.vehicles) {
-                if (v.driver) continue;
+                if (v.driver || v.remoteControlled || v.destroyed) continue;
                 const d = this.position.distanceTo(v.mesh.position);
                 if (d < 8) {
                     this.vehicle = v;
@@ -1492,6 +1524,44 @@ export class Player {
         // Coyote Timer decay
         if (this.coyoteTimer > 0) {
             this.coyoteTimer -= dt;
+        }
+
+        // Ragdoll: limp body. Controls locked, limbs flail, whole body tumbles while airborne
+        // and flops flat (face up/down) once it lands. Runs before stumble so it wins.
+        if (this.ragdollTimer > 0) {
+            this.ragdollTimer -= dt;
+            const tt = performance.now() / 1000;
+            const fl = Math.min(1, this.ragdollTimer * 2);
+            this.leftArm.rotation.x = Math.sin(tt * 9) * 1.4 * fl;
+            this.rightArm.rotation.x = Math.sin(tt * 9 + 2.1) * 1.4 * fl;
+            this.leftArm.rotation.z = -0.6 - Math.abs(Math.sin(tt * 6)) * 0.5;
+            this.rightArm.rotation.z = 0.6 + Math.abs(Math.sin(tt * 6 + 1)) * 0.5;
+            this.leftLeg.rotation.x = Math.sin(tt * 8 + 1) * 0.9 * fl;
+            this.rightLeg.rotation.x = Math.sin(tt * 8 + 3) * 0.9 * fl;
+            this.head.rotation.x = Math.sin(tt * 5) * 0.25;
+
+            if (!this.onGround) {
+                // free tumble in the air
+                this.ragRot.x += this.ragAng.x * dt;
+                this.ragRot.z += this.ragAng.z * dt;
+            } else {
+                // flop towards lying flat on the nearest side (a multiple of 90 degrees)
+                this.ragAng.multiplyScalar(Math.exp(-6 * dt));
+                const target = Math.round(this.ragRot.x / (Math.PI / 2)) * (Math.PI / 2);
+                const tx = Math.abs(target % Math.PI) < 0.01 ? Math.PI / 2 * Math.sign(target || 1) : target;
+                this.ragRot.x += (tx - this.ragRot.x) * Math.min(1, 8 * dt);
+                this.ragRot.z += (0 - this.ragRot.z) * Math.min(1, 8 * dt);
+                // slide to a stop like a limp body
+                this.velocity.x *= Math.exp(-3 * dt);
+                this.velocity.z *= Math.exp(-3 * dt);
+            }
+            this.mesh.rotation.x = this.ragRot.x;
+            this.mesh.rotation.z = this.ragRot.z;
+
+            move.x = 0; move.z = 0; move.jump = false;
+            if (this.ragdollTimer <= 0 || (input.jump && this.ragdollTotal - this.ragdollTimer > 1 && this.onGround)) {
+                this.endRagdoll();
+            }
         }
 
         // Handle active stumble (prevent movement, animate)
@@ -1698,7 +1768,9 @@ export class Player {
             this.head.rotation.z = 0;
         }
 
-        if (this.animState === 'dance') {
+        if (this.ragdollTimer > 0) {
+            // limbs are driven by the ragdoll block in update(); don't let walk/idle overwrite them
+        } else if (this.animState === 'dance') {
             // Logic handled separately
         } else if (this.animState === 'wave') {
             // Simple timed wave: lift right arm and rotate at the elbow-ish
