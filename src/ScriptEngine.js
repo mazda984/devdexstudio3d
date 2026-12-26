@@ -64,6 +64,8 @@ export const hooks = {
     setSky: null,      // (hexColor)
     openUrl: null,
     setBrightness: null, // (0..1) day/night light level
+    brightnessGet: null, // () -> current 0..1 light level
+    shakeCamera: null,  // (amount, seconds)
     broadcast: null,   // (command, args) -> sends a 'script_cmd' to other players
 };
 
@@ -228,6 +230,107 @@ export const WORLD_COMMANDS = {
     day(world) { if (hooks.setBrightness) hooks.setBrightness(0.75); if (world.scene) world.scene.fog = null; },
     nofog(world) { if (world.scene) world.scene.fog = null; },
 
+
+    // ---- doors & gates (script-driven; the Key/Door toolbar items work separately)
+    // opendoor? block [seconds] - block turns non-solid for N seconds (default 3), then closes.
+    opendoor(world, [name, secs]) {
+        findBlocks(world, name).forEach(b => {
+            if (b.userData._scriptOpen) return;
+            b.userData._scriptOpen = true;
+            const was = b.userData.collide !== false;
+            setCollide(world, b, false);
+            setOpacity(b, 0.25);
+            setTimeout(() => { setCollide(world, b, was); setOpacity(b, 1); b.userData._scriptOpen = false; }, num(secs, 3) * 1000);
+        });
+    },
+    lockdoor(world, [name]) { findBlocks(world, name).forEach(b => { setCollide(world, b, true); setOpacity(b, 1); }); },
+    unlockdoor(world, [name]) { findBlocks(world, name).forEach(b => { setCollide(world, b, false); setOpacity(b, 0.25); }); },
+
+    // ---- timing / show-off
+    // countdown? 5 "GO!" - big on-screen 5..4..3..2..1 then the final text
+    countdown(world, [n, finalText]) {
+        const total = Math.min(60, Math.max(1, parseInt(n, 10) || 5));
+        for (let i = 0; i <= total; i++) {
+            setTimeout(() => {
+                if (!hooks.banner) return;
+                const left = total - i;
+                hooks.banner(left > 0 ? String(left) : (finalText || 'GO!'), left > 0 ? 1 : 2);
+            }, i * 1000);
+        }
+    },
+    // lightning? - quick white flash of the whole map
+    lightning(world) {
+        if (!hooks.setBrightness || !hooks.brightnessGet) return;
+        const base = hooks.brightnessGet();
+        [0, 120, 200, 330].forEach((t, i) => setTimeout(() => hooks.setBrightness(i % 2 === 0 ? 1 : base), t));
+        setTimeout(() => hooks.setBrightness(base), 450);
+        if (hooks.sfx) hooks.sfx('rocketExplode', 0.25);
+    },
+    // meteor? x z [radius] - a glowing rock falls from the sky and explodes where it lands
+    meteor(world, [x, z, radius]) {
+        const b = world.createBlock(num(x), 90, num(z), 3, 3, 3, 0xff5a00, ['static']);
+        b.name = '_meteor';
+        const mats = Array.isArray(b.material) ? b.material : [b.material];
+        mats.forEach(m => { if (m.emissive) { m.emissive.setHex(0xff3300); m.emissiveIntensity = 1.2; } });
+        setCollide(world, b, false);
+        let y = 90;
+        const iv = setInterval(() => {
+            y -= 2.2; b.position.y = y; b.rotation.x += 0.2; b.rotation.z += 0.15;
+            if (y <= 2) {
+                clearInterval(iv);
+                if (hooks.explode) hooks.explode(new THREE.Vector3(num(x), 2, num(z)), num(radius, 14), 70, 40);
+                world.removePart(b);
+            }
+        }, 30);
+    },
+    // earthquake? [seconds] [strength] - every block wobbles, camera shakes
+    earthquake(world, [secs, strength]) {
+        const dur = num(secs, 3) * 1000, amt = num(strength, 0.25);
+        const parts = (world.items || []).filter(o => o.isMesh && o.visible).slice(0, 300);
+        const base = parts.map(p => p.position.clone());
+        const t0 = performance.now();
+        if (hooks.shakeCamera) hooks.shakeCamera(amt * 4, dur / 1000);
+        const iv = setInterval(() => {
+            const el = performance.now() - t0;
+            if (el > dur) { parts.forEach((p, i) => p.position.copy(base[i])); clearInterval(iv); return; }
+            parts.forEach((p, i) => { p.position.x = base[i].x + (Math.random() - 0.5) * amt; p.position.z = base[i].z + (Math.random() - 0.5) * amt; });
+        }, 40);
+    },
+    // swap? blockA blockB - exchange positions
+    swap(world, [a, b]) {
+        const A = findBlocks(world, a)[0], B = findBlocks(world, b)[0];
+        if (!A || !B) return;
+        const t = A.position.clone(); A.position.copy(B.position); B.position.copy(t);
+    },
+    // lookat? block targetBlock - turn a block to face another
+    lookat(world, [a, b]) {
+        const B = findBlocks(world, b)[0];
+        if (!B) return;
+        findBlocks(world, a).forEach(A => { A.rotation.y = Math.atan2(B.position.x - A.position.x, B.position.z - A.position.z); });
+    },
+    // settime? day|night|dusk|dawn
+    settime(world, [t]) {
+        const k = String(t || 'day').toLowerCase();
+        const table = { day: [0.75, null], dawn: [0.45, 'orange'], dusk: [0.3, 'purple'], night: [0.1, 'black'] };
+        const [b, fog] = table[k] || table.day;
+        if (hooks.setBrightness) hooks.setBrightness(b);
+        if (world.scene) world.scene.fog = fog ? new THREE.FogExp2(world.constructor.parseColorArg(fog), 0.012) : null;
+    },
+    // colorall? red - paint every block
+    colorall(world, [col]) { const h = world.constructor.parseColorArg(col); (world.items || []).filter(o => o.isMesh).forEach(b => setColor(world, b, h)); },
+    // hideall? / showall? - affect every block that has the given name prefix ("all" = everything)
+    hideall(world, [prefix]) { WORLD_COMMANDS.hide(world, [(prefix || 'all')]); },
+    showall(world, [prefix]) { WORLD_COMMANDS.show(world, [(prefix || 'all')]); },
+    // trail? block [colour] - drops a small fading cube at the block's position
+    trail(world, [name, col]) {
+        const hex = world.constructor.parseColorArg(col || 'white');
+        findBlocks(world, name).forEach(b => {
+            const t = world.createBlock(b.position.x, b.position.y, b.position.z, 0.5, 0.5, 0.5, hex, ['static']);
+            setCollide(world, t, false);
+            let o = 1; const iv = setInterval(() => { o -= 0.1; setOpacity(t, Math.max(0, o)); if (o <= 0) { clearInterval(iv); world.removePart(t); } }, 80);
+        });
+    },
+
     // ---- messages (everyone sees)
     message(world, args) { if (hooks.message) hooks.message(args.join(' ')); },
     announce(world, args) { if (hooks.banner) hooks.banner(args[0] || '', num(args[1], 3)); },
@@ -329,6 +432,77 @@ export const PLAYER_COMMANDS = {
     wave(p) { p.startWave(); },
     stopdance(p) { p.stopDance(); },
     shake(p, [s]) { p.triggerStumble(num(s, 1.5)); },
+
+
+    // ---- extra player effects
+    // knockback? block [force] - launches the player away from a block (default: the touched one)
+    knockback(p, [name, force], ctx) {
+        const src = (name && findBlocks(ctx.world, name)[0]) || ctx.target;
+        const f = num(force, 40);
+        const dir = src ? new THREE.Vector3().subVectors(p.mesh.position, src.position) : new THREE.Vector3((Math.random() - 0.5), 0, (Math.random() - 0.5));
+        dir.y = 0; if (dir.lengthSq() < 1e-4) dir.set(1, 0, 0);
+        dir.normalize();
+        p.velocity.x = dir.x * f; p.velocity.z = dir.z * f; p.velocity.y = f * 0.5; p.onGround = false;
+    },
+    // pull? block [force] - sucks the player toward a block
+    pull(p, [name, force], ctx) {
+        const src = (name && findBlocks(ctx.world, name)[0]) || ctx.target;
+        if (!src) return;
+        const dir = new THREE.Vector3().subVectors(src.position, p.mesh.position).normalize().multiplyScalar(num(force, 35));
+        p.velocity.x = dir.x; p.velocity.z = dir.z; p.velocity.y = Math.max(p.velocity.y, 8); p.onGround = false;
+    },
+    // poison? 5 4 - 5 damage per second for 4 seconds
+    poison(p, [dmg, secs]) {
+        const per = num(dmg, 5), n = Math.min(60, Math.round(num(secs, 4)));
+        for (let i = 1; i <= n; i++) setTimeout(() => { if (!p.isDead) p.takeDamage(per); }, i * 1000);
+        p.chat('Poisoned!');
+    },
+    // regen? 5 6 - heals 5 per second for 6 seconds
+    regen(p, [amt, secs]) {
+        const per = num(amt, 5), n = Math.min(60, Math.round(num(secs, 5)));
+        for (let i = 1; i <= n; i++) setTimeout(() => { if (!p.isDead) p.health = Math.min(p.maxHealth, p.health + per); }, i * 1000);
+        p.chat('Regenerating...');
+    },
+    // superjump? 90 10 - high jumps for N seconds ; lowgravity? 10 - floaty for N seconds
+    superjump(p, [v, secs]) { PLAYER_COMMANDS.jump(p, [v || 90, secs || 10]); },
+    lowgravity(p, [secs]) { PLAYER_COMMANDS.gravity(p, [-30, secs || 10]); },
+    slowmo(p, [secs]) { PLAYER_COMMANDS.speed(p, [6, secs || 5]); },
+    sprint(p, [secs]) { PLAYER_COMMANDS.speed(p, [38, secs || 8]); },
+    // invisible? 5 / visible? - hide your own avatar (other players see the same via presence)
+    invisible(p, [secs]) {
+        p.mesh.visible = false; p._invisible = true;
+        if (secs !== undefined) setTimeout(() => { p.mesh.visible = true; p._invisible = false; }, num(secs, 5) * 1000);
+    },
+    visible(p) { p.mesh.visible = true; p._invisible = false; },
+    // bigplayer? 2 / tiny? 0.5 / normalsize? - scale the avatar (visual only)
+    bigplayer(p, [s]) { p.mesh.scale.setScalar(num(s, 2)); },
+    tiny(p, [s]) { p.mesh.scale.setScalar(num(s, 0.5)); },
+    normalsize(p) { p.mesh.scale.setScalar(1); },
+    bighead(p, [s]) { if (p.head) p.head.scale.setScalar(num(s, 2.2)); },
+    normalhead(p) { if (p.head) p.head.scale.setScalar(1); },
+    // spinme? - makes your avatar do a quick 360
+    spinme(p, [secs]) {
+        const dur = num(secs, 1) * 1000, t0 = performance.now(), y0 = p.mesh.rotation.y;
+        const iv = setInterval(() => {
+            const k = (performance.now() - t0) / dur;
+            if (k >= 1) { clearInterval(iv); return; }
+            p.mesh.rotation.y = y0 + k * Math.PI * 2;
+        }, 16);
+    },
+    // sit? / lie? aren't available; emote with wave?/dance?. givehealthpack? is just heal.
+    // score? <n> - adds to a simple personal score shown in chat (keeps a running total)
+    score(p, [n]) {
+        window.__nbloxScore = (window.__nbloxScore || 0) + num(n, 1);
+        p.chat(`Score: ${window.__nbloxScore}`);
+    },
+    resetscore() { window.__nbloxScore = 0; },
+    // ifscore? 10 command args... - runs the command once your score is at least N
+    ifscore(p, [n, cmd, ...rest], ctx) { if ((window.__nbloxScore || 0) >= num(n, 1)) runCommand(cmd, rest, ctx); },
+    // ifnear? block distance command args... - run only if the player is close to a block
+    ifnear(p, [name, dist, cmd, ...rest], ctx) {
+        const b = findBlocks(ctx.world, name)[0];
+        if (b && p.mesh.position.distanceTo(b.position) <= num(dist, 8)) runCommand(cmd, rest, ctx);
+    },
 
     // ---- tools & keys
     givetool(p, args) {
@@ -527,6 +701,67 @@ export const TICK_COMMANDS = {
         findBlocks(world, name).forEach(b => {
             const o = base(b, '_wobbleBase', b.rotation.z);
             b.rotation.z = o + Math.sin((t / num(period, 2)) * Math.PI * 2) * THREE.MathUtils.degToRad(num(deg, 15));
+        });
+    },
+
+    // elevator? <block> <height> [period] - rises, pauses, falls, pauses (smooth lift)
+    elevator(world, rule, t) {
+        const [name, h, period] = rule.args;
+        findBlocks(world, name).forEach(b => {
+            const y0 = base(b, '_elevBase', b.position.y);
+            const p = num(period, 8), ph = (t % p) / p;
+            let k = ph < 0.4 ? ph / 0.4 : ph < 0.5 ? 1 : ph < 0.9 ? 1 - (ph - 0.5) / 0.4 : 0;
+            k = k * k * (3 - 2 * k);
+            b.position.y = y0 + k * num(h, 10);
+        });
+    },
+    // swing? <block> [degrees] [period] - pendulum around its top edge
+    swing(world, rule, t) {
+        const [name, deg, period] = rule.args;
+        findBlocks(world, name).forEach(b => {
+            const top = base(b, '_swingTop', { y: b.position.y + (b.userData.serial?.h || 1) * b.scale.y / 2, x: b.position.x, z: b.position.z });
+            const len = (b.userData.serial?.h || 1) * b.scale.y / 2;
+            const a = Math.sin((t / num(period, 3)) * Math.PI * 2) * THREE.MathUtils.degToRad(num(deg, 35));
+            b.rotation.z = a;
+            b.position.x = top.x + Math.sin(a) * len;
+            b.position.y = top.y - Math.cos(a) * len;
+        });
+    },
+    // colorflash? <block> <colorA> <colorB> [period] - alternates between two colors
+    colorflash(world, rule, t) {
+        const [name, a, b2, period] = rule.args;
+        const on = Math.floor(t / num(period, 0.5)) % 2 === 0;
+        const hex = world.constructor.parseColorArg(on ? a : b2);
+        findBlocks(world, name).forEach(b => setColor(world, b, hex));
+    },
+    // sine? <block> <x|y|z> <amplitude> <period> - generic smooth oscillation on any axis
+    sine(world, rule, t) {
+        const [name, axis, amp, period] = rule.args;
+        findBlocks(world, name).forEach(b => {
+            const a = (axis || 'y').toLowerCase();
+            const o = base(b, '_sineBase', { x: b.position.x, y: b.position.y, z: b.position.z });
+            b[ 'position' ][a] = o[a] + Math.sin((t / num(period, 3)) * Math.PI * 2) * num(amp, 2);
+        });
+    },
+    // conveyor? <block> <dx> <dz> - pushes the local player standing on top of it
+    conveyor(world, rule) {
+        const [name, dx, dz] = rule.args;
+        const p = window.__nbloxPlayer;
+        if (!p || p.isDead || !p.onGround) return;
+        findBlocks(world, name).forEach(b => {
+            const box = new THREE.Box3().setFromObject(b);
+            const f = p.mesh.position;
+            if (f.x >= box.min.x && f.x <= box.max.x && f.z >= box.min.z && f.z <= box.max.z && Math.abs(f.y - box.max.y) < 0.6) {
+                p.velocity.x += num(dx, 1) * 0.6; p.velocity.z += num(dz, 0) * 0.6;
+            }
+        });
+    },
+    // sway? <block> [degrees] [period] - like wobble but around the Y axis (a signpost in the wind)
+    sway(world, rule, t) {
+        const [name, deg, period] = rule.args;
+        findBlocks(world, name).forEach(b => {
+            const o = base(b, '_swayBase', b.rotation.y);
+            b.rotation.y = o + Math.sin((t / num(period, 4)) * Math.PI * 2) * THREE.MathUtils.degToRad(num(deg, 20));
         });
     },
     // door? <block> <x|y|z> <distance> [period] - opens and closes on a cycle (a trap door / gate)

@@ -1603,6 +1603,7 @@ export class Player {
             this.velocity.y = this.jumpForce;
             this.onGround = false;
             this.coyoteTimer = 0; // Prevent multi-jump
+            try { if (window.__nbloxFire) window.__nbloxFire('jump'); } catch (e) {}
             this.playSound(this.jumpBuffer);
         }
 

@@ -380,6 +380,24 @@ export class World {
                 rules.push({ event: 'key', key: keyMatch[1].toLowerCase(), command: keyMatch[2].toLowerCase(), args: parseArgs(keyMatch[3]), raw: line });
                 continue;
             }
+            // OnJump command? ...  - every time the player jumps
+            const jumpMatch = line.match(/^OnJump\s+(\w+)\?\s*(.*)$/i);
+            if (jumpMatch) {
+                rules.push({ event: 'jump', command: jumpMatch[1].toLowerCase(), args: parseArgs(jumpMatch[2]), raw: line });
+                continue;
+            }
+            // OnLowHealth:30 command? ...  - once each time health drops below 30
+            const lowMatch = line.match(/^OnLowHealth:(\d+)\s+(\w+)\?\s*(.*)$/i);
+            if (lowMatch) {
+                rules.push({ event: 'lowhealth', threshold: parseInt(lowMatch[1], 10), command: lowMatch[2].toLowerCase(), args: parseArgs(lowMatch[3]), raw: line });
+                continue;
+            }
+            // OnChat:word command? ...  - when the local player types a chat message containing "word"
+            const chatMatch = line.match(/^OnChat:(\S+)\s+(\w+)\?\s*(.*)$/i);
+            if (chatMatch) {
+                rules.push({ event: 'chat', word: chatMatch[1].toLowerCase(), command: chatMatch[2].toLowerCase(), args: parseArgs(chatMatch[3]), raw: line });
+                continue;
+            }
             // OnDeath command? ...  - whenever the local player dies
             const deathMatch = line.match(/^OnDeath\s+(\w+)\?\s*(.*)$/i);
             if (deathMatch) {
@@ -495,6 +513,21 @@ export class World {
                 let st = this._ruleStates.get(rule); if (!st) this._ruleStates.set(rule, st = {});
                 runRule(rule, { world: this, player, target: null, broadcast: false }, st);
             }
+        });
+    }
+
+    // OnLowHealth:<n> rules: fire once each time health falls below n (re-arms when it rises again).
+    updateHealthRules(player) {
+        if (!this.scriptRules || !player) return;
+        this.scriptRules.forEach(rule => {
+            if (rule.event !== 'lowhealth') return;
+            const below = !player.isDead && player.health < rule.threshold;
+            if (below && !rule._armedFired) {
+                rule._armedFired = true;
+                if (!this._ruleStates) this._ruleStates = new Map();
+                let st = this._ruleStates.get(rule); if (!st) this._ruleStates.set(rule, st = {});
+                runRule(rule, { world: this, player, target: null, broadcast: false }, st);
+            } else if (!below) rule._armedFired = false;
         });
     }
 

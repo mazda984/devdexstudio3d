@@ -31,6 +31,7 @@ import JSZip from 'jszip';
 import { World, buildPartMaterials } from './World.js';
 import { Vehicle } from './Vehicle.js';
 import * as Physics from './Physics.js';
+import { optimizeModel } from './ModelOptimizer.js';
 import { hooks as scriptHooks, allCommandNames } from './ScriptEngine.js';
 import { Player, createPlayerMesh } from './Player.js';
 import { RemotePlayer } from './RemotePlayer.js';
@@ -60,6 +61,33 @@ window.__nbloxRoom = room;
 // the entire map is compressed and embedded directly inside the URL itself. Whoever opens
 // the link gets the exact bytes back out of the URL - nothing to upload, nothing that can be
 // "down", nothing that can silently fail.
+// --- Short share links ---------------------------------------------------------------------
+// The compressed map data can be tens of KB, which makes a very long URL. jsonblob.com is a free
+// public JSON store with CORS enabled; we save the data there and share only "?blob=<id>".
+async function uploadMapBlob(encodedData) {
+    try {
+        const resp = await fetch('https://jsonblob.com/api/jsonBlob', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            body: JSON.stringify({ v: 1, data: encodedData })
+        });
+        if (!resp.ok) return null;
+        const loc = resp.headers.get('Location') || resp.headers.get('x-jsonblob-id') || resp.headers.get('x-jsonblob');
+        if (!loc) return null;
+        const id = loc.split('/').pop();
+        return /^[A-Za-z0-9-]{8,}$/.test(id) ? id : null;
+    } catch (e) {
+        console.warn('Short-link upload failed, using the long link instead:', e);
+        return null;
+    }
+}
+async function fetchMapBlob(id) {
+    const resp = await fetch('https://jsonblob.com/api/jsonBlob/' + encodeURIComponent(id), { headers: { 'Accept': 'application/json' } });
+    if (!resp.ok) throw new Error('blob ' + resp.status);
+    const json = await resp.json();
+    return json && json.data;
+}
+
 async function encodeMapForUrl(mapName, saveObj) {
     const zip = new JSZip();
 
@@ -529,7 +557,12 @@ room.initialize().then(() => {
             return;
         }
 
-        const dataParam = params.get('data');
+        let dataParam = params.get('data');
+        const blobParam = params.get('blob');
+        if (!dataParam && blobParam) {
+            try { dataParam = await fetchMapBlob(blobParam); }
+            catch (e) { console.warn('Failed to fetch short-link map data:', e); addChatMessage && addChatMessage('System', 'Couldn\'t load the map from the short link (host unreachable).'); }
+        }
         const bucket = params.get('bucket');
         const rid = params.get('rid');
 
@@ -2108,12 +2141,21 @@ document.getElementById('tool-publish').onclick = async () => {
             }
 
             let playUrl;
+            // Short link: upload the (already compressed) map data to a free JSON host and put
+            // only its tiny ID in the URL. Falls back to the long self-contained link if the
+            // upload isn't possible (offline, blocked, CORS...).
+            let shortBlobId = null;
+            if (encodedData && encodedData.length > 800) {
+                shortBlobId = await uploadMapBlob(encodedData);
+            }
             // Modern browsers/servers comfortably handle URLs well beyond 100KB, so only fall
             // back to the local-only link for genuinely huge maps (e.g. embedded music tracks).
             const MAX_URL_DATA_LENGTH = 100000;
 
             // Carry the Devdex-equipped-avatar params (if this session was opened
-            if (encodedData && encodedData.length <= MAX_URL_DATA_LENGTH) {
+            if (shortBlobId) {
+                playUrl = `${window.location.origin}${window.location.pathname}?play=${encodeURIComponent(mapName)}&blob=${shortBlobId}`;
+            } else if (encodedData && encodedData.length <= MAX_URL_DATA_LENGTH) {
                 // Self-contained shareable link: the map itself lives in the URL, so this
                 // works for ANYONE who opens it, with no server/service dependency at all.
                 // (Deliberately NOT carrying over devdexItemImage/devdexItemType/
@@ -2207,7 +2249,8 @@ document.getElementById('tool-script').onclick = () => {
                     <b>Block names</b>: exact <code>door1</code>, wildcard <code>lava*</code>, or <code>all</code>.<br>
                     <b>Player</b>: kill? heal? fullheal? damage? sethealth? maxhealth? shield? ragdoll? speed? jump? gravity? resetstats? launch? push? fling? freeze? stumble? tpTo? tpxyz? tprandom? tpup? tpforward? tpswap? spawnpoint? say? dance? wave? giveTool? removetool? giveweapon? removeweapon? givekey? removekey? haskey? iftool? ifhealth? random? delay? repeat?<br>
                     <b>Blocks</b>: hide? show? toggle? delete? clone? color? randomcolor? transparency? opacity? glow? unglow? rename? move? moveto? goto? rotate? setrotation? size? grow? shrink? scatter? collide? anchor? unanchor? drop? bounce? shove? spawn? spawnrain? place? explode? explodeat? sound? sky? fog? nofog? brightness? darkness? night? day? message? announce?<br>
-                    <b>Animations</b> (OnTickUpdate): changecolor? rise? fall? spin? bob? slide? orbit? patrol? pulse? blink? flicker? rainbow? fade? shake? wobble? door?<br>
+                    <b>More</b>: opendoor? lockdoor? unlockdoor? countdown? lightning? meteor? earthquake? swap? lookat? settime? colorall? trail? knockback? pull? poison? regen? superjump? lowgravity? slowmo? sprint? invisible? bigplayer? tiny? bighead? spinme? score? ifscore? ifnear? · events: OnJump OnLowHealth:30 OnChat:word<br>
+                    <b>Animations</b> (OnTickUpdate): elevator? swing? colorflash? sine? conveyor? sway? changecolor? rise? fall? spin? bob? slide? orbit? patrol? pulse? blink? flicker? rainbow? fade? shake? wobble? door?<br>
                     <b>Examples</b>:<br>
                     <code>OnTouch:pad speed? 40 5 once</code> · <code>OnTouch:btn hide? wall &amp;&amp; sound? rocketExplode</code><br>
                     <code>OnTickUpdate:spin? fan 180 y</code> · <code>OnTickUpdate:bob? coin 1.5 2</code> · <code>OnTimer:20 spawnrain? ball 10 0 0 30 red</code><br>
@@ -2888,7 +2931,18 @@ document.getElementById('model-file-input').addEventListener('change', (e) => {
         addChatMessage('System', `"${file.name}" is ${Math.round(file.size / 1024 / 1024 * 10) / 10}MB - large models can make the Publish link too long to share. Consider a lower-poly model or compressed textures if sharing fails.`);
     }
     const reader = new FileReader();
-    reader.onload = () => spawnModel3D(null, reader.result, file.name);
+    reader.onload = async () => {
+        // Shrink the model first (fewer polygons, small JPEG texture) so the Publish link stays
+        // short - the model's bytes are embedded in the link itself.
+        addChatMessage('System', `Optimizing "${file.name}" to keep the share link short...`);
+        const res = await optimizeModel(reader.result, { maxTris: 2500, maxTexture: 128, quality: 0.55, onStatus: (s) => console.log('[model]', s) });
+        if (res.after < res.before) {
+            addChatMessage('System', `✅ "${file.name}": ${Math.round(res.before / 1024)}KB -> ${Math.round(res.after / 1024)}KB` + (res.trisBefore ? ` (${res.trisBefore} -> ${res.trisAfter} triangles)` : ''));
+        } else {
+            addChatMessage('System', `Couldn't shrink "${file.name}" - using the original file.`);
+        }
+        spawnModel3D(null, res.buffer, file.name);
+    };
     reader.onerror = () => addChatMessage('System', `Couldn't read "${file.name}".`);
     reader.readAsArrayBuffer(file);
     e.target.value = ''; // allow re-selecting the same file later
@@ -3470,7 +3524,17 @@ function updateVehicleSync(dt) {
 // ScriptEngine.js is a standalone command library; these hooks give it access to things that
 // live in main.js's scope (explosions, sound, chat, key inventory, HUD banner, networking).
 window.__nbloxHeldKeys = heldKeys;
-window.__nbloxFire = (event) => { try { world.fireRules(event, player); } catch (e) {} };
+window.__nbloxFire = (event, text) => {
+    try {
+        if (event === 'chat') world.fireRules('chat', player, r => String(text || '').toLowerCase().includes(r.word));
+        else world.fireRules(event, player);
+    } catch (e) {}
+};
+window.__nbloxPlayer = player;
+scriptHooks.brightnessGet = () => (world.lighting && world.lighting.brightness !== undefined ? world.lighting.brightness : 0.75);
+// camera shake used by earthquake?
+let camShakeAmt = 0, camShakeUntil = 0;
+scriptHooks.shakeCamera = (amt, secs) => { camShakeAmt = amt; camShakeUntil = performance.now() + secs * 1000; };
 scriptHooks.explode = (center, radius, force, damage) => {
     explodeAt(center, radius, force, damage);
     spawnExplosionVFX(center);
@@ -3562,9 +3626,17 @@ function updateDoors(dt) {
 
         if (!o.userData.opensWithKeyId || !heldKeys.has(o.userData.opensWithKeyId)) return;
 
-        const halfSpan = Math.max(o.userData.serial?.w || 1, o.userData.serial?.d || 1) / 2 + 1.4;
-        const d = o.position.distanceTo(player.mesh.position);
-        if (d > halfSpan) return;
+        // Distance to the door's actual box (not its centre): a tall/wide door's centre can be
+        // several units from a player who is standing right in front of it, which used to force
+        // you to stand ON the door for it to open. Check the player's body (feet..head) against
+        // the box grown by a reach margin instead.
+        const doorBox = new THREE.Box3().setFromObject(o);
+        const reach = 2.2;
+        const feet = player.mesh.position;
+        const body = new THREE.Box3(
+            new THREE.Vector3(feet.x - 0.5, feet.y, feet.z - 0.5),
+            new THREE.Vector3(feet.x + 0.5, feet.y + 4.5, feet.z + 0.5));
+        if (!doorBox.clone().expandByScalar(reach).intersectsBox(body)) return;
 
         const delay = o.userData.reopenDelay !== undefined ? o.userData.reopenDelay : 3;
         o.userData._collideBeforeOpen = o.userData.collide !== false;
@@ -5103,6 +5175,7 @@ function startGame(mapName, mapData = null, opts = {}) {
     try {
         const existingParams = new URLSearchParams(window.location.search);
         const existingData = existingParams.get('data');
+        const existingBlob = existingParams.get('blob');
         const existingBucket = existingParams.get('bucket');
         const existingRid = existingParams.get('rid');
         const existingId = existingParams.get('id');
@@ -5112,13 +5185,15 @@ function startGame(mapName, mapData = null, opts = {}) {
         // Test, matching how this game is meant to be shared/played for real vs. just being
         // built. Computed here (not after this try block) since these params are only in
         // scope inside it.
-        isPublishedPlaySession = !!(existingData || (existingBucket && existingRid) || existingId);
+        isPublishedPlaySession = !!(existingData || existingBlob || (existingBucket && existingRid) || existingId);
 
         // NOTE: no longer carrying over devdexItemImage/devdexItemType/devdexUsername here -
         // those reflect whatever's equipped on the Devdex site in this browser tab, not
         // anything about the map itself, so a saved/played link stays clean of them.
         let playUrl;
-        if (existingData) {
+        if (existingBlob) {
+            playUrl = `${window.location.origin}${window.location.pathname}?play=${encodeURIComponent(mapName)}&blob=${existingBlob}`;
+        } else if (existingData) {
             // Self-contained link - keep it exactly as-is.
             playUrl = `${window.location.origin}${window.location.pathname}?play=${encodeURIComponent(mapName)}&data=${existingData}`;
         } else if (existingBucket && existingRid) {
@@ -6894,6 +6969,7 @@ chatInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
         const msg = chatInput.value.trim();
         if (msg.length > 0) {
+            try { if (window.__nbloxFire && !msg.startsWith('/')) setTimeout(() => window.__nbloxFire('chat', msg), 0); } catch (e) {}
             // Ban word detection (case-insensitive, simple containment)
             const lower = msg.toLowerCase();
             const bannedWord = 'n word'; // placeholder, detection below uses exact slur check
@@ -7313,6 +7389,7 @@ function updatePlaying(dt) {
     menuGroup.visible = false;
     updateWeaponSystem(dt);
     updateVehicleSync(dt);
+    world.updateHealthRules(player);
     updateKeyPickups(dt);
     updateDoors(dt);
     updateHealthHUD();
@@ -7641,6 +7718,11 @@ function updatePlaying(dt) {
             -Math.cos(cameraYaw) * Math.cos(cameraPitch)
         );
         camera.position.copy(eyePos);
+        if (performance.now() < camShakeUntil) {
+            camera.position.x += (Math.random() - 0.5) * camShakeAmt;
+            camera.position.y += (Math.random() - 0.5) * camShakeAmt;
+            camera.position.z += (Math.random() - 0.5) * camShakeAmt;
+        }
         camera.lookAt(eyePos.clone().add(lookDir));
         if (world.skyboxMesh) world.skyboxMesh.position.copy(camera.position);
     } else {
@@ -7676,6 +7758,11 @@ function updatePlaying(dt) {
     }
 
     camera.position.copy(camPos);
+    if (performance.now() < camShakeUntil) {
+        camera.position.x += (Math.random() - 0.5) * camShakeAmt;
+        camera.position.y += (Math.random() - 0.5) * camShakeAmt;
+        camera.position.z += (Math.random() - 0.5) * camShakeAmt;
+    }
     camera.lookAt(focusPoint);
 
     if (world.skyboxMesh) world.skyboxMesh.position.copy(camera.position);
