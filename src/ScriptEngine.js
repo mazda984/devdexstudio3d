@@ -64,6 +64,8 @@ export const hooks = {
     setSky: null,      // (hexColor)
     openUrl: null,
     setBrightness: null, // (0..1) day/night light level
+    startTag: null,    // (seconds) begin the ebelemece (tag) game loop
+    stopTag: null,     // () end it and restore everyone
     brightnessGet: null, // () -> current 0..1 light level
     shakeCamera: null,  // (amount, seconds)
     broadcast: null,   // (command, args) -> sends a 'script_cmd' to other players
@@ -433,6 +435,14 @@ export const PLAYER_COMMANDS = {
     stopdance(p) { p.stopDance(); },
     shake(p, [s]) { p.triggerStumble(num(s, 1.5)); },
 
+
+    // ---- ebelemece (tag game) -------------------------------------------------------------
+    // ebelemece? [roundSeconds]  - starts the game: every round (default 20s) a different player
+    // is "ebe": they get a sword and grow bigger while the round goes on. Everyone agrees on who
+    // it is because the pick comes from the shared clock + the sorted player list.
+    ebelemece(p, [secs]) { if (hooks.startTag) hooks.startTag(num(secs, 20)); },
+    ebe(p, [secs]) { if (hooks.startTag) hooks.startTag(num(secs, 20)); },
+    ebestop() { if (hooks.stopTag) hooks.stopTag(); },
 
     // ---- extra player effects
     // knockback? block [force] - launches the player away from a block (default: the touched one)

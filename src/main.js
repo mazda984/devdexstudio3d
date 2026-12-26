@@ -2249,6 +2249,7 @@ document.getElementById('tool-script').onclick = () => {
                     <b>Block names</b>: exact <code>door1</code>, wildcard <code>lava*</code>, or <code>all</code>.<br>
                     <b>Player</b>: kill? heal? fullheal? damage? sethealth? maxhealth? shield? ragdoll? speed? jump? gravity? resetstats? launch? push? fling? freeze? stumble? tpTo? tpxyz? tprandom? tpup? tpforward? tpswap? spawnpoint? say? dance? wave? giveTool? removetool? giveweapon? removeweapon? givekey? removekey? haskey? iftool? ifhealth? random? delay? repeat?<br>
                     <b>Blocks</b>: hide? show? toggle? delete? clone? color? randomcolor? transparency? opacity? glow? unglow? rename? move? moveto? goto? rotate? setrotation? size? grow? shrink? scatter? collide? anchor? unanchor? drop? bounce? shove? spawn? spawnrain? place? explode? explodeat? sound? sky? fog? nofog? brightness? darkness? night? day? message? announce?<br>
+                    <b>Ebelemece</b>: ebelemece? 20 (her tur başka ebe, kılıç + büyüme) · ebestop?<br>
                     <b>More</b>: opendoor? lockdoor? unlockdoor? countdown? lightning? meteor? earthquake? swap? lookat? settime? colorall? trail? knockback? pull? poison? regen? superjump? lowgravity? slowmo? sprint? invisible? bigplayer? tiny? bighead? spinme? score? ifscore? ifnear? · events: OnJump OnLowHealth:30 OnChat:word<br>
                     <b>Animations</b> (OnTickUpdate): elevator? swing? colorflash? sine? conveyor? sway? changecolor? rise? fall? spin? bob? slide? orbit? patrol? pulse? blink? flicker? rainbow? fade? shake? wobble? door?<br>
                     <b>Examples</b>:<br>
@@ -2934,8 +2935,8 @@ document.getElementById('model-file-input').addEventListener('change', (e) => {
     reader.onload = async () => {
         // Shrink the model first (fewer polygons, small JPEG texture) so the Publish link stays
         // short - the model's bytes are embedded in the link itself.
-        addChatMessage('System', `Optimizing "${file.name}" to keep the share link short...`);
-        const res = await optimizeModel(reader.result, { maxTris: 2500, maxTexture: 128, quality: 0.55, onStatus: (s) => console.log('[model]', s) });
+        addChatMessage('System', `Optimizing "${file.name}" (keeps the shape, only shrinks textures and extra polygons)`);
+        const res = await optimizeModel(reader.result, { targetBytes: 300 * 1024, onStatus: (s) => console.log('[model]', s) });
         if (res.after < res.before) {
             addChatMessage('System', `✅ "${file.name}": ${Math.round(res.before / 1024)}KB -> ${Math.round(res.after / 1024)}KB` + (res.trisBefore ? ` (${res.trisBefore} -> ${res.trisAfter} triangles)` : ''));
         } else {
@@ -3579,6 +3580,96 @@ scriptHooks.banner = (text, seconds = 3) => {
 // screens stay identical; they apply it via world.runRemoteCommand() (no re-broadcast).
 scriptHooks.broadcast = (cmd, args) => { try { room.send({ type: 'script_cmd', cmd, args }); } catch (e) {} };
 
+
+// --- Ebelemece (tag) game ---------------------------------------------------------------------
+// Started by the script command `ebelemece? 20`. Every `period` seconds (on the shared clock, so
+// all players change round at the same instant) one player becomes the "ebe": they get a sword and
+// slowly GROW during the round. The ebe is picked deterministically - sorted list of every player
+// in the room, index = round number - so every client computes the same answer with no network
+// messages, and nobody is ebe two rounds in a row while 2+ players are present.
+const tagGame = { active: false, period: 20, round: -1, itId: null, itName: '', gaveSword: false, scaled: {} };
+const tagHud = document.createElement('div');
+tagHud.style.cssText = 'position:fixed; top:8px; left:50%; transform:translateX(-50%); z-index:99997; padding:6px 18px; font:bold 18px sans-serif; color:#fff; background:rgba(0,0,0,0.55); border-radius:8px; display:none; pointer-events:none; text-shadow:0 1px 3px #000;';
+document.body.appendChild(tagHud);
+
+function makeTagSword() {
+    const g = new THREE.Group();
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.25, 3.6, 0.55), new THREE.MeshStandardMaterial({ color: 0xdfe6ee, metalness: 0.8, roughness: 0.25 }));
+    blade.position.y = -2.2;
+    const guard = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.25, 0.4), new THREE.MeshStandardMaterial({ color: 0xc9a227, metalness: 0.7, roughness: 0.4 }));
+    guard.position.y = -0.35;
+    g.add(blade, guard);
+    g.name = '_tagSword';
+    g.position.set(0, -1.6, 0.2);
+    return g;
+}
+function setTagSword(armGroup, on) {
+    if (!armGroup) return;
+    const old = armGroup.getObjectByName('_tagSword');
+    if (on && !old) armGroup.add(makeTagSword());
+    else if (!on && old) armGroup.remove(old);
+}
+function tagPlayerIds() {
+    const ids = [room.clientId];
+    for (const id in remotePlayers) { const rp = remotePlayers[id]; if (rp && rp.mesh) ids.push(id); }
+    return ids.filter(Boolean).sort();
+}
+function tagRestoreAll() {
+    player.mesh.scale.setScalar(1);
+    setTagSword(player.rightArm, false);
+    for (const id in remotePlayers) {
+        const rp = remotePlayers[id];
+        if (rp && rp.mesh) { rp.mesh.scale.setScalar(1); setTagSword(rp.rightArm, false); }
+    }
+    if (tagGame.gaveSword && equippedWeapon === 'sword') scriptHooks.removeWeapon();
+    tagGame.gaveSword = false;
+}
+function updateTagGame(dt) {
+    if (!tagGame.active) { if (tagHud.style.display !== 'none') tagHud.style.display = 'none'; return; }
+    const now = room.getSyncedTime() / 1000;
+    const round = Math.floor(now / tagGame.period);
+    const into = now - round * tagGame.period;
+
+    if (round !== tagGame.round) {
+        tagGame.round = round;
+        const ids = tagPlayerIds();
+        tagGame.itId = ids[round % ids.length];
+        const iAmIt = tagGame.itId === room.clientId;
+        const rp = remotePlayers[tagGame.itId];
+        tagGame.itName = iAmIt ? 'SEN' : ((rp && rp.name) || 'Oyuncu');
+        // everybody back to normal first, then dress the new ebe
+        tagRestoreAll();
+        if (iAmIt) {
+            scriptHooks.giveWeapon('sword');
+            tagGame.gaveSword = true;
+            scriptHooks.banner('SEN EBESİN! 🗡️', 3);
+        } else {
+            scriptHooks.banner(`Ebe: ${tagGame.itName} - kaç!`, 3);
+        }
+    }
+
+    // grow during the round (1.5x -> 2.6x), sword in hand
+    const s = 1.5 + 1.1 * (into / tagGame.period);
+    const itMesh = tagGame.itId === room.clientId ? player.mesh : (remotePlayers[tagGame.itId] && remotePlayers[tagGame.itId].mesh);
+    if (itMesh) itMesh.scale.setScalar(s);
+    const itArm = tagGame.itId === room.clientId ? player.rightArm : (remotePlayers[tagGame.itId] && remotePlayers[tagGame.itId].rightArm);
+    setTagSword(itArm, true);
+    // anybody else who joined mid-round or isn't ebe stays normal size
+    for (const id in remotePlayers) {
+        const r = remotePlayers[id];
+        if (r && r.mesh && id !== tagGame.itId && r.mesh.scale.x !== 1) { r.mesh.scale.setScalar(1); setTagSword(r.rightArm, false); }
+    }
+    if (tagGame.itId !== room.clientId && player.mesh.scale.x !== 1) { player.mesh.scale.setScalar(1); setTagSword(player.rightArm, false); }
+
+    tagHud.style.display = 'block';
+    tagHud.textContent = `🏃 Ebe: ${tagGame.itName}   ⏱ ${Math.ceil(tagGame.period - into)}`;
+}
+scriptHooks.startTag = (period) => {
+    tagGame.active = true; tagGame.period = Math.max(5, period || 20); tagGame.round = -1;
+    addChatMessage('System', `🗡️ Ebelemece başladı! Her tur ${tagGame.period} saniye.`);
+};
+scriptHooks.stopTag = () => { if (!tagGame.active) return; tagGame.active = false; tagRestoreAll(); tagHud.style.display = 'none'; };
+
 // OnKey:<letter> rules - fire when the player presses that key during play.
 window.addEventListener('keydown', (e) => {
     if (gameState !== 'PLAYING' && gameState !== 'TEST') return;
@@ -3651,6 +3742,7 @@ function updateDoors(dt) {
 // alongside resetWeaponState(), and also brings back any key collected this session so it's
 // there again next time you press Play, same as the weapon pickups.
 function resetKeyDoorState() {
+    try { scriptHooks.stopTag(); } catch (e) {}
     // Undo any script-made fog/darkness so the map's own saved lighting comes back.
     try { scene.fog = null; applyWorldLighting(world.lighting && world.lighting.brightness); } catch (e) {}
     heldKeys.clear();
@@ -7389,6 +7481,7 @@ function updatePlaying(dt) {
     menuGroup.visible = false;
     updateWeaponSystem(dt);
     updateVehicleSync(dt);
+    updateTagGame(dt);
     world.updateHealthRules(player);
     updateKeyPickups(dt);
     updateDoors(dt);

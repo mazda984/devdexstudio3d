@@ -46,92 +46,119 @@ function shrinkTexture(tex, maxSize, quality) {
     });
 }
 
+// Measures a scene: triangle count + bounding box size (used to verify the result still looks right).
+function measure(root) {
+    let tris = 0, bad = false;
+    root.updateMatrixWorld(true);
+    root.traverse(o => {
+        if (!o.isMesh || !o.geometry) return;
+        const pos = o.geometry.getAttribute('position');
+        if (!pos || pos.count === 0) { bad = true; return; }
+        tris += (o.geometry.index ? o.geometry.index.count : pos.count) / 3;
+        const arr = pos.array;
+        for (let i = 0; i < arr.length; i += Math.max(3, Math.floor(arr.length / 300 / 3) * 3)) {
+            if (!Number.isFinite(arr[i]) || !Number.isFinite(arr[i + 1]) || !Number.isFinite(arr[i + 2])) { bad = true; break; }
+        }
+    });
+    const box = new THREE.Box3().setFromObject(root);
+    const size = box.getSize(new THREE.Vector3());
+    return { tris, size, bad };
+}
+
+// One optimisation pass at a given quality level. Returns an ArrayBuffer or null on failure.
+async function runPass(buffer, level, say) {
+    const gltf = await loadGLB(buffer);
+    const root = gltf.scene || gltf.scenes[0];
+    const meshes = [];
+    root.traverse(o => { if (o.isMesh && o.geometry) meshes.push(o); });
+    const original = measure(root);
+
+    // ---- polygon reduction: GENTLE. Never touches small meshes, keeps at least 55% of each
+    // mesh's triangles, and every result is checked (finite numbers + same overall size) and
+    // reverted if it looks damaged. Skinned/morphed meshes are left exactly as they are.
+    const ratio = Math.max(0.55, Math.min(1, level.maxTris / Math.max(1, original.tris)));
+    if (ratio < 1) {
+        say(`Reducing polygons (${Math.round(original.tris)} -> ~${Math.round(original.tris * ratio)})...`);
+        const simplifier = new SimplifyModifier();
+        for (const m of meshes) {
+            if (m.isSkinnedMesh || (m.geometry.morphAttributes && Object.keys(m.geometry.morphAttributes).length)) continue;
+            const g0 = m.geometry;
+            const t0 = (g0.index ? g0.index.count : g0.getAttribute('position').count) / 3;
+            if (t0 < 3000) continue;
+            try {
+                const merged = mergeVertices(g0.clone(), 1e-5);
+                const verts = merged.getAttribute('position').count;
+                const remove = Math.floor(verts * (1 - ratio));
+                if (remove < 50 || verts - remove < 100) continue;
+                const simple = simplifier.modify(merged, remove);
+                simple.computeBoundingBox();
+                const a = g0.boundingBox || (g0.computeBoundingBox(), g0.boundingBox);
+                const sa = a.getSize(new THREE.Vector3()), sb = simple.boundingBox.getSize(new THREE.Vector3());
+                const ok = ['x', 'y', 'z'].every(k => Math.abs(sa[k] - sb[k]) <= Math.max(0.02 * sa[k], 1e-4) + 0.1 * sa[k]);
+                const finite = Number.isFinite(sb.x) && Number.isFinite(sb.y) && Number.isFinite(sb.z);
+                if (ok && finite && simple.getAttribute('position').count > 0) m.geometry = simple;
+            } catch (e) { console.warn('Simplify skipped for a mesh:', e); }
+            await new Promise(r => setTimeout(r, 0));
+        }
+    }
+
+    // ---- textures: keep everything the material uses visually (base colour + normal-free look),
+    // just make the image smaller. Material values (colour, roughness, metalness) stay untouched.
+    say('Shrinking textures...');
+    const cache = new Map();
+    for (const m of meshes) {
+        const mats = Array.isArray(m.material) ? m.material : [m.material];
+        for (const mat of mats) {
+            if (!mat) continue;
+            ['normalMap', 'aoMap', 'bumpMap', 'displacementMap', 'lightMap'].forEach(k => { if (mat[k]) mat[k] = null; });
+            if (mat.map && !(mat.transparent || mat.alphaTest > 0)) {
+                const key = mat.map;
+                if (!cache.has(key)) cache.set(key, await shrinkTexture(key, level.maxTexture, level.quality));
+                const small = cache.get(key);
+                if (small) mat.map = small;
+            }
+            mat.needsUpdate = true;
+        }
+    }
+
+    say('Packing model...');
+    const out = await exportGLB(root);
+    if (!(out instanceof ArrayBuffer)) return null;
+
+    // ---- verify: re-load the packed file and compare against the original
+    const check = await loadGLB(out.slice(0));
+    const after = measure(check.scene || check.scenes[0]);
+    if (after.bad || after.tris < original.tris * 0.4) return null;
+    for (const k of ['x', 'y', 'z']) {
+        if (original.size[k] > 1e-3 && Math.abs(after.size[k] - original.size[k]) > original.size[k] * 0.12 + 0.05) return null;
+    }
+    return { buffer: out, tris: Math.round(after.tris), trisBefore: Math.round(original.tris) };
+}
+
 /**
- * @param {ArrayBuffer} buffer original GLB/GLTF bytes
- * @param {{maxTris?:number, maxTexture?:number, quality?:number, onStatus?:(s:string)=>void}} opts
- * @returns {Promise<{buffer:ArrayBuffer, before:number, after:number, trisBefore:number, trisAfter:number}>}
+ * Shrinks a GLB for the share link without wrecking it. Tries a gentle level first and only
+ * goes smaller if the file is still big; every result is verified, and if nothing passes the
+ * original bytes are returned untouched.
  */
 export async function optimizeModel(buffer, opts = {}) {
-    const maxTris = opts.maxTris || 2500;
-    const maxTexture = opts.maxTexture || 128;
-    const quality = opts.quality || 0.55;
     const say = opts.onStatus || (() => {});
+    const target = opts.targetBytes || 300 * 1024;
     const before = buffer.byteLength;
-
-    try {
-        say('Loading model...');
-        const gltf = await loadGLB(buffer);
-        const root = gltf.scene || gltf.scenes[0];
-
-        const meshes = [];
-        root.traverse(o => { if (o.isMesh && o.geometry) meshes.push(o); });
-
-        // ---- pass 1: clean attributes and count triangles
-        let trisBefore = 0;
-        for (const m of meshes) {
-            const g = m.geometry;
-            ['tangent', 'uv1', 'uv2', 'uv3'].forEach(n => { if (g.getAttribute(n)) g.deleteAttribute(n); });
-            if (m.material && m.material.map && g.getAttribute('color')) g.deleteAttribute('color');
-            trisBefore += (g.index ? g.index.count : g.getAttribute('position').count) / 3;
+    const levels = [
+        { maxTris: 40000, maxTexture: 512, quality: 0.72 },
+        { maxTris: 20000, maxTexture: 384, quality: 0.65 },
+        { maxTris: 12000, maxTexture: 256, quality: 0.6 },
+    ];
+    let best = null;
+    for (const level of levels) {
+        try {
+            const r = await runPass(buffer, level, say);
+            if (r && r.buffer.byteLength < before && (!best || r.buffer.byteLength < best.buffer.byteLength)) best = r;
+            if (best && best.buffer.byteLength <= target) break;
+        } catch (e) {
+            console.warn('Model optimisation pass failed:', e);
         }
-
-        // ---- pass 2: decimate to the triangle budget
-        const ratio = Math.min(1, maxTris / Math.max(1, trisBefore));
-        if (ratio < 1) {
-            say(`Reducing polygons (${Math.round(trisBefore)} -> ~${maxTris})...`);
-            const simplifier = new SimplifyModifier();
-            for (const m of meshes) {
-                if (m.isSkinnedMesh) continue; // skinned geometry can't be decimated safely
-                try {
-                    let g = m.geometry;
-                    g = mergeVertices(g, 1e-4);
-                    const verts = g.getAttribute('position').count;
-                    const remove = Math.floor(verts * (1 - ratio));
-                    if (remove > 0 && verts - remove >= 12) {
-                        const simple = simplifier.modify(g, remove);
-                        simple.computeBoundingBox();
-                        m.geometry = simple;
-                    } else {
-                        m.geometry = g;
-                    }
-                } catch (e) { console.warn('Simplify skipped for a mesh:', e); }
-                // let the browser breathe between meshes
-                await new Promise(r => setTimeout(r, 0));
-            }
-        }
-
-        // ---- pass 3: textures - keep only base colour, shrink it
-        say('Shrinking textures...');
-        const cache = new Map();
-        for (const m of meshes) {
-            const mats = Array.isArray(m.material) ? m.material : [m.material];
-            for (const mat of mats) {
-                if (!mat) continue;
-                ['normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'bumpMap', 'displacementMap', 'alphaMap', 'lightMap'].forEach(k => { if (mat[k]) mat[k] = null; });
-                if (mat.map) {
-                    if (!cache.has(mat.map)) cache.set(mat.map, await shrinkTexture(mat.map, maxTexture, quality));
-                    const small = cache.get(mat.map);
-                    if (small) mat.map = small;
-                }
-                if (mat.metalness !== undefined) mat.metalness = 0;
-                if (mat.roughness !== undefined) mat.roughness = 0.9;
-                mat.needsUpdate = true;
-            }
-        }
-
-        let trisAfter = 0;
-        meshes.forEach(m => {
-            const g = m.geometry;
-            trisAfter += (g.index ? g.index.count : g.getAttribute('position').count) / 3;
-        });
-
-        say('Packing model...');
-        const out = await exportGLB(root);
-        if (out instanceof ArrayBuffer && out.byteLength < before) {
-            return { buffer: out, before, after: out.byteLength, trisBefore: Math.round(trisBefore), trisAfter: Math.round(trisAfter) };
-        }
-    } catch (e) {
-        console.warn('Model optimisation failed, using the original file:', e);
     }
+    if (best) return { buffer: best.buffer, before, after: best.buffer.byteLength, trisBefore: best.trisBefore, trisAfter: best.tris };
     return { buffer, before, after: before, trisBefore: 0, trisAfter: 0 };
 }
